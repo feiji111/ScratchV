@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import enum
 import math
+from numbers import Integral
 from dataclasses import dataclass, replace
 from typing import Optional
 
@@ -15,7 +16,7 @@ from scratchv.analysis.adapters import IRCFGAdapter
 from scratchv.analysis.cfg import build_cfg, compute_dominators
 from scratchv.analysis.cfg_validation import verify_cfg
 from scratchv.analysis.ir_diagnostics import IRContextLine, capture_ir_context, ir_fix_hint
-from scratchv.ir.types import DataType, OpCode, Program
+from scratchv.ir.types import DataType, OpCode, Program, valid_float_bit_pattern
 
 
 class ErrorLevel(enum.Enum):
@@ -54,7 +55,9 @@ class OpcodeSpec:
     family: Optional[str] = None
 
 
-# T: identical numeric types; F: identical floating point types.
+# T: identical numeric types; F: identical floating point types;
+# N: identical MIN/MAX types (i32/f32/f64);
+# I32: all operands and the result are i32.
 OPCODE_SPECS = {}
 for _ops, _count, _family in (
     ((OpCode.ADD, OpCode.SUB, OpCode.MUL, OpCode.DIV, OpCode.MATMUL, OpCode.DOT), 2, "T"),
@@ -64,9 +67,11 @@ for _ops, _count, _family in (
       OpCode.SQRT, OpCode.REDUCE_MEAN, OpCode.COS, OpCode.SIN,
       OpCode.RECIPROCAL), 1, "F"),
     ((OpCode.CONV, OpCode.GEMM), 3, "T"),
+    ((OpCode.MIN, OpCode.MAX), 2, "N"),
 ):
     for _op in _ops:
         OPCODE_SPECS[_op] = OpcodeSpec(_count, _count, True, _family)
+OPCODE_SPECS[OpCode.REM] = OpcodeSpec(2, 2, True, "I32")
 OPCODE_SPECS.update({
     OpCode.CONCAT: OpcodeSpec(1, None, True, "T"),
     OpCode.GATHER: OpcodeSpec(2, 2, True),
@@ -78,7 +83,7 @@ OPCODE_SPECS.update({
     OpCode.STORE: OpcodeSpec(2, 2, False),
     OpCode.BR: OpcodeSpec(0, 0, False),
     OpCode.BR_IF: OpcodeSpec(1, 2, False),
-    OpCode.RETURN: OpcodeSpec(0, 1, False),
+    OpCode.RETURN: OpcodeSpec(0, None, False),
     OpCode.FOR: OpcodeSpec(0, 0, True),
     OpCode.ENDFOR: OpcodeSpec(0, 0, False),
 })
@@ -88,6 +93,11 @@ _RULES = {name: i for i, name in enumerate((
 ))}
 _FLOATS = (DataType.FLOAT32, DataType.FLOAT64)
 _INTS = (DataType.INT32, DataType.INT64)
+_MIN_MAX_TYPES = frozenset({
+    DataType.INT32,
+    DataType.FLOAT32,
+    DataType.FLOAT64,
+})
 
 
 def _valid_constant(value, dtype):
@@ -155,6 +165,10 @@ class IRVerifier:
             self._emit("type-consistency", "invalid-dtype", f"invalid dtype: {value.dtype!r}", loc, value.name)
         elif value.is_constant and not _valid_constant(value.const_value, value.dtype):
             self._emit("type-consistency", "invalid-constant", "constant metadata is incompatible with dtype", loc, value.name)
+        if value.bit_pattern is not None and (
+                not value.is_constant or not valid_float_bit_pattern(value.dtype, value.bit_pattern)):
+            self._emit("type-consistency", "invalid-bit-pattern",
+                       "constant bit_pattern is incompatible with dtype", loc, value.name)
 
     def _define(self, definitions, ambiguous, value, loc, instruction=None):
         if value.name in definitions:
@@ -188,8 +202,6 @@ class IRVerifier:
             self._check_value(value, (fi, -1, -1, "return", ri))
         for li, value in enumerate(func.locals):
             self._check_value(value, (fi, -1, -1, "local", li))
-        if len(func.returns) > 1:
-            self._emit("type-consistency", "return-signature", "at most one return type is supported", function_loc)
         if not func.blocks:
             self._emit("entry-existence", "no-entry", "function has no basic blocks", function_loc)
             return
@@ -369,9 +381,18 @@ class IRVerifier:
         values = inst.operands + ([inst.dest] if inst.dest is not None else [])
         if spec.family and values and all(isinstance(v.dtype, DataType) for v in values):
             types = [v.dtype for v in values]
-            if len(set(types)) != 1 or (spec.family == "F" and types[0] not in _FLOATS):
+            if (len(set(types)) != 1
+                    or (spec.family == "F" and types[0] not in _FLOATS)
+                    or (spec.family == "N" and types[0] not in _MIN_MAX_TYPES)
+                    or (spec.family == "I32" and types[0] != DataType.INT32)):
                 error("signature-types", "incompatible types: " + ", ".join(t.value for t in types))
         if inst.opcode == OpCode.LOAD_CONST and inst.dest is not None and isinstance(inst.dest.dtype, DataType):
+            bits = inst.attrs.get("bit_pattern")
+            if bits is not None:
+                if not valid_float_bit_pattern(inst.dest.dtype, bits):
+                    error("load-bit-pattern", "LOAD_CONST bit_pattern is incompatible with result dtype")
+                elif inst.dest.bit_pattern is not None and bits != inst.dest.bit_pattern:
+                    error("bit-pattern-disagreement", "LOAD_CONST bit_pattern differs from result metadata")
             value = inst.attrs.get("value")
             if not _valid_constant(value, inst.dest.dtype):
                 error("load-constant", "LOAD_CONST value is missing or incompatible with result dtype")
@@ -409,12 +430,27 @@ class IRVerifier:
                     error("comparison", "BR_IF requires a supported cmp_op")
                 if all(isinstance(v.dtype, DataType) for v in inst.operands) and inst.operands[0].dtype != inst.operands[1].dtype:
                     error("comparison-types", "BR_IF comparison types differ")
-        if inst.opcode == OpCode.RETURN and len(func.returns) == 1:
-            if count != 1:
-                error("return-count", "declared return requires one value")
-            elif (isinstance(inst.operands[0].dtype, DataType) and isinstance(func.returns[0].dtype, DataType)
-                  and inst.operands[0].dtype != func.returns[0].dtype):
-                error("return-type", "returned dtype differs from declared return")
+        if inst.opcode == OpCode.RETURN and func.returns:
+            if count != len(func.returns):
+                error("return-count", "returned value count differs from declared return signature")
+            else:
+                for index, (actual, declared) in enumerate(zip(inst.operands, func.returns)):
+                    if (isinstance(actual.dtype, DataType) and isinstance(declared.dtype, DataType)
+                            and actual.dtype != declared.dtype):
+                        error("return-type", f"returned dtype at index {index} differs from declared return")
+                    shape = declared.shape
+                    if (not isinstance(shape, (tuple, list)) or any(
+                        isinstance(d, bool) or not isinstance(d, Integral) or d < 0 for d in shape)):
+                        error("return-shape", f"ShapeError: invalid declared result shape at index {index}")
+                    else:
+                        definition = definitions.get(actual.name)
+                        source = definition.value if definition is not None else actual
+                        boundary = any(actual.name == value.name for value in (
+                            *func.params, *self.program.global_values))
+                        actual_shape = actual.shape or source.shape
+                        if ((actual_shape or boundary) and isinstance(actual_shape, (tuple, list))
+                                and tuple(actual_shape) != tuple(shape)):
+                            error("return-shape", f"ShapeError: returned shape at index {index} differs from declared return")
         if inst.opcode in (OpCode.LOAD, OpCode.STORE):
             address = inst.operands[0]
             definition = definitions.get(address.name) if address.name not in ambiguous else None

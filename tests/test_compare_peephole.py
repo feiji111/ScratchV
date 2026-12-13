@@ -318,8 +318,21 @@ def test_unified_html_contains_three_independent_benchmark_sections():
     assert rendered.count("14个微型规则案例") == 1
     assert rendered.count("23个 DSL 案例") == 1
     assert rendered.count("cnn.onnx standalone A/B") == 1
-    for value in (31, 22, 306, 305, 889, 865):
+    # Codegen may add required constant materialization. The renderer must
+    # display this run's actual measurements, not a historical instruction
+    # count that also accepted illegal register/immediate assembly.
+    values = (
+        micro["summary"]["before_instructions"],
+        micro["summary"]["after_instructions"],
+        dsl.total_before, dsl.total_after,
+        cnn["instructions"]["baseline"], cnn["instructions"]["optimized"],
+    )
+    for value in values:
         assert f">{value:,}<" in rendered
+    assert dsl.total_before == sum(case.before_total for case in dsl.cases)
+    assert dsl.total_after == sum(case.after_total for case in dsl.cases)
+    assert dsl.total_saved == sum(case.saved for case in dsl.cases)
+    assert dsl.total_before - dsl.total_after == dsl.total_saved > 0
     assert "Commit:" not in rendered
     assert "类别" not in rendered
     assert "输入摘要" not in rendered
@@ -337,11 +350,38 @@ def test_make_and_ci_use_only_the_unified_peephole_html():
     assert "peephole_compare.html" not in makefile
     assert "peephole_dsl_compare.html" not in makefile
     assert "cnn_peephole_compare.html" not in makefile
-    assert "make -s ci-peephole" in workflow
+    assert "make -s bench-peephole" in workflow
     assert "actions/upload-artifact@v4" in workflow
     assert "name: peephole-benchmark-report" in workflow
     assert "benchmark_reports/peephole_benchmark.html" in workflow
     assert "if-no-files-found: error" in workflow
+
+    # Exercise Make's dependency expansion: CI measurements contain no pytest
+    # or CLI smoke; the independent local target still runs both first.
+    import subprocess
+
+    measured = subprocess.run(
+        ["make", "-n", "-s", "bench-peephole", "PY=python3"],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout
+    standalone = subprocess.run(
+        ["make", "-n", "-s", "ci-peephole", "PY=python3"],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout
+    assert "pytest" not in measured and "-m scratchv.backend.asm_peephole" not in measured
+    assert "pytest tests/test_asm_peephole" in standalone
+    assert "-m scratchv.backend.asm_peephole --list-rules" in standalone
+    for script in (
+        "bench_asm_peephole.py", "compare_peephole.py",
+        "compare_peephole_cnn.py",
+    ):
+        command = f"python3 benchmarks/{script}"
+        assert measured.count(command) == standalone.count(command) == 1
+    assert measured.count("python3 benchmarks/compare_peephole_html.py") == 2
+    assert standalone.count("python3 benchmarks/compare_peephole_html.py") == 2
+    assert "--sizes 1 2 100 --fusion-ratio 0.3 --repeats 2" in measured
+    assert "--repeats 2 --output-dir benchmark_reports" in measured
+    assert standalone.index("pytest") < standalone.index("python3 benchmarks/bench_asm_peephole.py")
 
 
 def test_unified_summary_contains_dynamic_sections_and_case_details():
@@ -356,7 +396,11 @@ def test_unified_summary_contains_dynamic_sections_and_case_details():
 
     assert summary.startswith("## Topic 13 Peephole Benchmark")
     assert "| 微型汇编案例 | 14 | 31 | 22 | 9 | 29.032% |" in summary
-    assert "| DSL 案例 | 23 | 306 | 305 | 1 |" in summary
+    assert (
+        f"| DSL 案例 | {len(dsl.cases)} | {dsl.total_before} | "
+        f"{dsl.total_after} | {dsl.total_saved} | "
+        f"{100.0 * dsl.total_saved / dsl.total_before:.3f}% |"
+    ) in summary
     assert "| CNN standalone | 1 | 889 | 865 | 24 |" in summary
     assert "| CNN 代码大小 | 3556 B | 3460 B | 96 B |" in summary
     assert summary.count("<details>") == 3
